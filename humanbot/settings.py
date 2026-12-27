@@ -551,6 +551,9 @@ class HarassConfig:
     private_multi_burst: int = 3         # 一次连发几条
     private_burst_gap: float = 1.2       # 连发间隔（秒）
     private_min_relation: str = "familiar"  # 关系门槛：陌生人不主动骚扰
+    # 允许对"刚聊过但关系还没升上去"的人主动发（stranger 也能骚扰）
+    # 默认关——只有明确要「轰炸」行为的实例才打开
+    private_allow_stranger: bool = False
     private_prob: float = 0.15           # 每次心跳检查的命中概率
 
     # ---- 群聊刷屏 ----

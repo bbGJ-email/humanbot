@@ -439,6 +439,7 @@ class BotManager:
                 return {"ok": True, "harass": b.settings.harass.__dict__}
             if name == "harass_trigger":
                 # 手动触发一次（测试用）：kind = private/group/voice
+                # force=True 跳过概率判定，直接尝试发送
                 kind = str(payload.get("kind") or "private")
                 fn = {"private": b.harass._tick_private,
                       "group": b.harass._tick_group,
@@ -446,7 +447,7 @@ class BotManager:
                       "call": b.harass._tick_call}.get(kind)
                 if fn is None:
                     return {"ok": False, "error": "未知的骚扰类型"}
-                fn()
+                fn(force=True)
                 return {"ok": True, "kind": kind}
             if name == "set_dnd":
                 ok = b.account.set_dnd(b.conn, int(payload.get("peer_id", 0)),

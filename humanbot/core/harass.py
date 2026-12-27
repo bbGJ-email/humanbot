@@ -97,11 +97,18 @@ class HarassEngine:
         except Exception:
             return set()
 
-    def _private_candidates(self, min_relation: str) -> List[Tuple[int, str]]:
-        """可主动骚扰的私聊对象（在线 + 关系达标 + 聊过）。"""
+    def _private_candidates(self, min_relation: str,
+                            allow_offline: bool = True,
+                            allow_stranger: bool = False
+                            ) -> List[Tuple[int, str]]:
+        """可主动骚扰的私聊对象（聊过 + 关系达标 [+ 在线]）。
+
+        allow_offline=True 时不强制对方在线——真人给刚聊过的人发消息
+        也不一定等到对方上线。完全没聊过的人永远排除。
+        allow_stranger=True 时忽略关系阶段（只要求聊过），
+        用于「轰炸」型实例——那种人格本来就不管什么关系。
+        """
         online = self._online_friends()
-        if not online:
-            return []
         need = _stage_rank(min_relation)
         out: List[Tuple[int, str]] = []
         try:
@@ -112,18 +119,19 @@ class HarassEngine:
             if conv["chat_type"] != "private":
                 continue
             peer = int(conv["peer_id"])
-            if peer not in online:
+            if not allow_offline and peer not in online:
                 continue
             # 从没聊过的不骚扰：真人不会莫名其妙找陌生人搭话
             if int(conv["last_ts"] or 0) <= 0:
                 continue
-            try:
-                st = self.rt.emotion.state(self.rt.bot_id, peer, "private")
-            except Exception:
-                continue
-            if _stage_rank(st.relation) < need:
-                continue
-            out.append((peer, str(conv.get("peer_name") or peer)))
+            if not allow_stranger:
+                try:
+                    st = self.rt.emotion.state(self.rt.bot_id, peer, "private")
+                except Exception:
+                    continue
+                if _stage_rank(st.relation) < need:
+                    continue
+            out.append((peer, str(conv["title"] or peer)))
         return out
 
     def _group_candidates(self) -> List[Tuple[int, str]]:
@@ -148,7 +156,7 @@ class HarassEngine:
                     continue
             except Exception:
                 pass
-            out.append((gid, str(conv.get("peer_name") or gid)))
+            out.append((gid, str(conv["title"] or gid)))
         return out
 
     # ------------------------------------------------------------------
@@ -203,15 +211,17 @@ class HarassEngine:
 
     # ---- 私聊连发 -------------------------------------------------------
 
-    def _tick_private(self) -> None:
+    def _tick_private(self, force: bool = False) -> None:
         c = self._cfg()
         if not getattr(c, "private_enabled", False):
             return
         if self._used_today("private") >= int(c.private_max_per_day):
             return
-        if random.random() >= float(c.private_prob):
+        if not force and random.random() >= float(c.private_prob):
             return
-        cands = self._private_candidates(str(c.private_min_relation))
+        cands = self._private_candidates(
+            str(c.private_min_relation),
+            allow_stranger=bool(getattr(c, "private_allow_stranger", False)))
         if not cands:
             return
         peer, name = pick(cands)
@@ -238,13 +248,13 @@ class HarassEngine:
 
     # ---- 群聊刷屏 -------------------------------------------------------
 
-    def _tick_group(self) -> None:
+    def _tick_group(self, force: bool = False) -> None:
         c = self._cfg()
         if not getattr(c, "group_enabled", False):
             return
         if self._used_today("group") >= int(c.group_max_per_day):
             return
-        if random.random() >= float(c.group_prob):
+        if not force and random.random() >= float(c.group_prob):
             return
         cands = self._group_candidates()
         if not cands:
@@ -276,15 +286,17 @@ class HarassEngine:
 
     # ---- 主动语音 -------------------------------------------------------
 
-    def _tick_voice(self) -> None:
+    def _tick_voice(self, force: bool = False) -> None:
         c = self._cfg()
         if not getattr(c, "voice_enabled", False):
             return
         if self._used_today("voice") >= int(c.voice_max_per_day):
             return
-        if random.random() >= float(c.voice_prob):
+        if not force and random.random() >= float(c.voice_prob):
             return
-        cands = self._private_candidates("acquaintance")
+        cands = self._private_candidates(
+            "acquaintance",
+            allow_stranger=bool(getattr(c, "private_allow_stranger", False)))
         if not cands:
             return
         peer, name = pick(cands)
@@ -304,7 +316,7 @@ class HarassEngine:
 
     # ---- 主动外呼 -------------------------------------------------------
 
-    def _tick_call(self) -> None:
+    def _tick_call(self, force: bool = False) -> None:
         c = self._cfg()
         if not getattr(c, "call_enabled", False):
             return
@@ -313,9 +325,11 @@ class HarassEngine:
             return
         if self._used_today("call") >= int(c.call_max_per_day):
             return
-        if random.random() >= float(c.call_prob):
+        if not force and random.random() >= float(c.call_prob):
             return
-        cands = self._private_candidates(str(c.call_min_relation))
+        cands = self._private_candidates(
+            str(c.call_min_relation),
+            allow_stranger=bool(getattr(c, "private_allow_stranger", False)))
         if not cands:
             return
         peer, name = pick(cands)
@@ -324,8 +338,9 @@ class HarassEngine:
         self._mark_cooldown("call", peer)
         import asyncio
         try:
-            asyncio.run_coroutine_threadsafe(
-                rt.call_flow.run_outgoing(peer, name, "voice", "突然很想听你说话"),
+            fut = asyncio.run_coroutine_threadsafe(
+                rt.call_flow.run_outgoing(peer, name, "voice",
+                                          "突然很想听你说话", force=True),
                 rt._loop)
         except Exception as exc:
             log.debug("主动外呼调度失败: %s", exc)
@@ -334,6 +349,29 @@ class HarassEngine:
         log.info("主动外呼 → %s", name)
         BUS.publish("harass", {"event": "call", "bot_id": rt.bot_id,
                                 "peer_id": peer})
+        # 主叫接口在部分服务端上不可用（返回「系统繁忙」）。
+        # 这时降级成一条语音条——「打电话轰炸」的意图不变，
+        # 至少让对方立刻听到她发癫。
+        def _fallback(f: Any) -> None:
+            try:
+                ok = f.result(timeout=40)
+            except Exception:
+                ok = False
+            if ok:
+                return
+            log.info("主动外呼未接通，降级为语音条 → %s", name)
+            try:
+                self._send_voice(peer, "private", self._make_line(
+                    "voice_lines",
+                    "喂喂喂！！刚才想给你打电话了！！\n结果没打通！！\n"
+                    "那我用说的！！\n我好想你啊！！！！"))
+            except Exception as exc:
+                log.debug("降级语音失败: %s", exc)
+
+        try:
+            rt.pool.submit(_fallback, fut)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 发送

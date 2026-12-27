@@ -265,12 +265,17 @@ class CallFlow:
     # ==================================================================
 
     async def run_outgoing(self, peer_id: int, peer_name: str = "",
-                           mode: str = "voice", reason: str = "") -> bool:
+                           mode: str = "voice", reason: str = "",
+                           force: bool = False) -> bool:
         """主动给某人打一个电话。返回是否接通。
 
-        由 BotRuntime.check_proactive_call 在满足条件时调度进来。
+        由 BotRuntime.check_proactive_call 在满足条件时调度进来；
+        harass._tick_call 也会调度（force=True，绕过全局 proactive_enabled
+        开关——因为那个开关是给普通实例用的，harass 是实例级独立开关）。
         """
-        if not self.call_cfg.enabled or not self.call_cfg.proactive_enabled:
+        if not self.call_cfg.enabled:
+            return False
+        if not force and not self.call_cfg.proactive_enabled:
             return False
         if self.talking:
             return False
