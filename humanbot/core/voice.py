@@ -16,11 +16,15 @@ import random
 import re
 import time
 import wave
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .logging_setup import BUS, get_logger
 
 log = get_logger("voice")
+
+# 语音条临时目录（合成后上传，上传完就删；这里只保留最近 30 个）
+VOICE_TMP_DIR = Path(__file__).resolve().parent.parent.parent / "assets" / "voice_tmp"
 
 
 # ============================================================================
@@ -326,6 +330,68 @@ class VoiceService:
                 return pcm
         # 全失败也要给一小段声音，不能返回空让调用方卡住
         return silence(400, self.cfg.sample_rate)
+
+    # -- 语音消息（不是通话，是发一条语音条）------------------------------
+
+    def synthesize_voice_file(self, text: str, mood: str = "平静") -> str:
+        """把一段话合成语音文件（wav），返回文件路径。
+
+        发语音消息需要先把音频传上服务器，SDK 只接受文件路径。
+        这条是**同步阻塞**的（内部跑事件循环），调用方必须放在线程池里。
+
+        用 mp3 直接上传体积小很多，但 edge-tts 的输出已经是 mp3，
+        转成 wav 会大 10 倍多——所以这里保留 mp3。
+        """
+        text = (text or "").strip()
+        if not text:
+            return ""
+        try:
+            import edge_tts
+        except ImportError:
+            log.error("缺少 edge-tts（pip install edge-tts）")
+            return ""
+
+        async def _run() -> bytes:
+            rate, pitch, vol = self._voice_params(mood)
+            voice = self.cfg.tts_voice
+            comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch,
+                                        volume=vol)
+            out = bytearray()
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    out.extend(chunk["data"])
+            return bytes(out)
+
+        try:
+            mp3 = asyncio.run(_run())
+        except Exception as exc:
+            log.error("语音条合成失败: %s", exc)
+            return ""
+        if not mp3:
+            log.warning("语音条返回空音频: %s", text[:20])
+            return ""
+
+        try:
+            out_dir = VOICE_TMP_DIR
+            out_dir.mkdir(parents=True, exist_ok=True)
+            name = "v_%d_%d.mp3" % (int(time.time() * 1000),
+                                   random.randint(0, 9999))
+            path = out_dir / name
+            with open(path, "wb") as f:
+                f.write(mp3)
+            # 只保留最近 30 个，别把磁盘塞满
+            try:
+                files = sorted(out_dir.glob("v_*.mp3"),
+                               key=lambda p: p.stat().st_mtime)
+                for old in files[:-30]:
+                    old.unlink(missing_ok=True)
+            except Exception:
+                pass
+            log.info("语音条已生成：%s（%d 字节）", path.name, len(mp3))
+            return str(path)
+        except Exception as exc:
+            log.error("语音条写文件失败: %s", exc)
+            return ""
 
     # -- 预热 --------------------------------------------------------------
 

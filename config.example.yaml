@@ -13,6 +13,21 @@ boxim:
   # - username: account_b
   #   password: xxx
   #   persona: persona_cute.yaml
+  # - username: crazy_bot          # 该实例行为跟别人不一样
+  #   password: xxx
+  #   persona: persona_crazy.yaml
+  #   overrides:                    # 只作用于这个账号的参数覆盖
+  #     humanize:
+  #       skip_enabled: false       # 从不已读不回
+  #       daily_send_limit: 1200
+  #     group:
+  #       respond_threshold: 0.25   # 群里几乎每条都插嘴
+  #     harass:                     # 主动骚扰（刷屏/语音/外呼）
+  #       enabled: true
+  #       group_enabled: true
+  #       private_enabled: true
+  #       voice_enabled: true
+  #       call_enabled: true
 model:
   providers:
   - id: main
@@ -218,6 +233,16 @@ voice:
 call:
   enabled: true
   allow_video: false
+  # 主动外呼：关系到 close 的对象可能接到 BOT 自己打来的电话（默认关）
+  proactive_enabled: false
+  proactive_max_per_day: 1
+  proactive_min_relation: close
+  proactive_peer_cooldown_hours: 24
+  proactive_chat_within_hours: 24
+  proactive_start_hour: 9
+  proactive_end_hour: 22
+  proactive_chance: 0.02
+  proactive_ring_timeout: 40
   video_excuse: 我摄像头好像坏了，语音行吗
   base_answer_prob: 0.92
   min_relation: acquaintance
@@ -243,6 +268,32 @@ call:
   intimacy_gain_per_min: 0.4
   energy_cost_per_min: 0.8
   anger_gain: 15
+# 主动骚扰（刷屏 / 主动语音 / 主动外呼）——全局默认全关
+# 需要哪个实例发疯，在该账号的 overrides.harass 里单独打开
+harass:
+  enabled: false
+  private_enabled: false
+  private_min_interval: 1800
+  private_max_per_day: 10
+  private_multi_burst: 3
+  private_burst_gap: 1.2
+  private_min_relation: familiar
+  private_prob: 0.15
+  group_enabled: false
+  group_min_interval: 300
+  group_max_per_day: 20
+  group_prob: 0.25
+  group_multi_burst: 2
+  voice_enabled: false
+  voice_min_interval: 3600
+  voice_max_per_day: 5
+  voice_prob: 0.08
+  voice_private_only: false
+  call_enabled: false
+  call_min_interval: 7200
+  call_max_per_day: 3
+  call_prob: 0.03
+  call_min_relation: familiar
 console:
   enabled: true
   host: 0.0.0.0

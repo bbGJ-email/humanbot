@@ -228,7 +228,9 @@ class Scheduler:
             weight = self.group_weight(msg, al, interests, msg.bot_id)
 
             # 记话题热度：只要在聊就累积，回复了的话权重更高
-            responding = weight >= 0.5 or dice(min(0.95, weight * 1.2))
+            threshold = float(getattr(g, "respond_threshold", 0.5) or 0.5)
+            scale = float(getattr(g, "respond_prob_scale", 1.2) or 1.2)
+            responding = weight >= threshold or dice(min(0.95, weight * scale))
             if self.interest is not None:
                 try:
                     self.interest.note(msg.bot_id, msg.chat_id, msg.text,

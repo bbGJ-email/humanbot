@@ -260,11 +260,147 @@ class CallFlow:
         finally:
             await self._finalize()
 
+    # ==================================================================
+    # 主动外呼（proactive call）
+    # ==================================================================
+
+    async def run_outgoing(self, peer_id: int, peer_name: str = "",
+                           mode: str = "voice", reason: str = "") -> bool:
+        """主动给某人打一个电话。返回是否接通。
+
+        由 BotRuntime.check_proactive_call 在满足条件时调度进来。
+        """
+        if not self.call_cfg.enabled or not self.call_cfg.proactive_enabled:
+            return False
+        if self.talking:
+            return False
+
+        self.peer_id = peer_id
+        self.peer_name = peer_name or str(peer_id)
+        self.mode = mode
+        self.pending_offer = None
+        self._started_at = time.time()
+        self._answered_at = 0.0
+        self._turn = 0
+        self._latencies = []
+
+        self.call_id = self.db.create_call(
+            self.bot.bot_id, peer_id, peer_name=self.peer_name,
+            direction="outgoing", mode=mode,
+            decision="proactive", decision_reason=(reason or "主动呼叫")[:200])
+        self._event("dialing", reason or "主动呼叫")
+        log.info("主动呼叫 %s：%s", self.peer_name, reason)
+        BUS.publish("call", {"event": "dialing", "peer_id": peer_id,
+                             "reason": reason})
+
+        await self._dial_and_talk()
+        return self._answered_at > 0
+
+    async def _dial_and_talk(self) -> None:
+        """主叫全流程：建桥 → /call(offer) → 等 accept → 通话。"""
+        session = self._make_session(is_caller=True)
+        self.bridge = RTCBridge(self.conn, self.settings)
+        try:
+            await self.bridge.open(self.peer_id, session)
+
+            # 生成 offer。服务器入站 UDP 被上游阻断，和被叫方向同理：
+            # offer 里只保留 TURN relay candidate，别把对端引向死路。
+            offer = await self.bridge.create_offer()
+            if self.call_cfg.ice_relay_only:
+                from .rtc import _relay_only
+                offer = _relay_only(offer)
+
+            # 商业版协议（照客户端实现）：POST /call，uid+mode 走参数，
+            # offer 放 body。对端会收到 100/101 来电消息（content=offer）。
+            await asyncio.to_thread(
+                self.conn.im._http.request, "POST",
+                "/api/webrtc/private/call",
+                params={"uid": self.peer_id,
+                        "mode": "voice" if self.mode != "video" else "video"},
+                json_data={"type": "offer", "sdp": offer})
+            log.info("已提交 /call（offer %d 字节）", len(offer))
+            self._event("ringing", "等待对方接听")
+
+            # 等被叫接听：accept(102) 或 answer(108) 都会把 SDP 送到桥上
+            timeout = int(getattr(self.call_cfg, "proactive_ring_timeout", 40))
+            if not await self._wait_remote_sdp(timeout):
+                log.info("%s 没接电话（%ds 无应答），取消呼叫",
+                         self.peer_name, timeout)
+                self._event("no_answer", "响铃 %ds 无人接" % timeout)
+                try:
+                    await asyncio.to_thread(self.conn.im.webrtc_cancel,
+                                            self.peer_id)
+                except Exception as exc:
+                    log.debug("取消呼叫失败: %s", exc)
+                # 让 _finalize 记录真实原因，别覆盖成 normal
+                self._dial_end = "no_answer"
+                self._hangup_kind = "timeout"
+                self.db.update_call(self.call_id, ended_at=now(),
+                                    end_reason="no_answer")
+                return
+
+            # 对方接了：应用 answer，补发候选，起心跳
+            await self.bridge.apply_remote_sdp(is_caller=True)
+            await self.bridge.flush_candidates(offer)
+            try:
+                await asyncio.to_thread(session.update_device,
+                                        camera=False, microphone=True,
+                                        screen_share=False)
+            except Exception as exc:
+                log.debug("上报设备状态失败: %s", exc)
+            self._answered_at = time.time()
+            self.db.update_call(self.call_id, answered_at=now(),
+                                decision="answered")
+            self._event("answered", "对方接通")
+            log.info("%s 接通了主动呼叫", self.peer_name)
+
+            try:
+                session._running = True
+                session._heartbeat_task = asyncio.ensure_future(
+                    session._private_heartbeat_loop(self.peer_id))
+            except Exception as exc:
+                log.debug("外呼心跳启动失败: %s", exc)
+
+            if not await self.bridge.wait_connected(25.0):
+                log.warning("WebRTC 连接超时（25s）")
+
+            # 接起第一句（外呼版本：自己打过去，语气是"想起你了"）
+            greet = self._dial_greeting()
+            await self._speak(greet, self._mood())
+            self.db.add_transcript(self.call_id, "bot", greet)
+
+            self.talking = True
+            self._last_activity = time.time()
+            await self._talk_loop()
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("主动呼叫异常: %s", exc)
+            self._event("error", str(exc)[:120])
+        finally:
+            await self._finalize()
+
+    def _dial_greeting(self) -> str:
+        """外呼的开场白：用接听语料换个说法，别像客服回访。"""
+        try:
+            line = self.voice.answer_line(
+                self.bot.emotion.state(self.bot.bot_id, self.peer_id,
+                                       "private").relation)
+            return line
+        except Exception:
+            return "喂？是我。"
+
+    # ==================================================================
+
     def _make_session(self, is_caller: bool):
         """通过 SDK 创建通话会话。"""
         from boxim import RTCMode
 
         mode = RTCMode.VOICE if self.mode != "video" else RTCMode.VIDEO
+        if is_caller:
+            return self.conn.im.create_call(
+                user_id=self.peer_id, mode=mode, is_caller=True)
         return self.conn.im.create_incoming_call(
             user_id=self.peer_id, mode=mode)
 
@@ -525,7 +661,8 @@ class CallFlow:
             self.db.update_call(
                 self.call_id, ended_at=now(), duration_sec=dur,
                 hangup_by=getattr(self, "_hangup_kind", "") and "bot" or "peer",
-                end_reason="normal", turn_count=self._turn,
+                end_reason=getattr(self, "_dial_end", "") or "normal",
+                turn_count=self._turn,
                 avg_latency_ms=avg, mood=self._mood())
             self._event("ended", "通话 %ds，%d 轮，平均延迟 %dms" % (
                 dur, self._turn, avg))

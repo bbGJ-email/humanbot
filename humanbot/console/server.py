@@ -137,6 +137,7 @@ class ConfigReq(BaseModel):
     group: Optional[Dict[str, Any]] = None
     voice: Optional[Dict[str, Any]] = None
     call: Optional[Dict[str, Any]] = None
+    harass: Optional[Dict[str, Any]] = None
     model: Optional[Dict[str, Any]] = None
 
 
@@ -282,6 +283,7 @@ def build_app(settings: Settings, db: Database, manager: Any,
             "bots": bots,
             "port": STATE.port,
             "ip": local_ip(),
+            "auto_reconnect": STATE.db.get_setting("auto_reconnect") == "1",
             "spent_today": sum(b.get("cost_today", 0) for b in bots),
             "budget": STATE.settings.model.daily_budget_usd,
             "providers": len(STATE.settings.model.providers),
@@ -1015,6 +1017,7 @@ def build_app(settings: Settings, db: Database, manager: Any,
             "group": s.group.__dict__,
             "voice": s.voice.__dict__,
             "call": s.call.__dict__,
+            "harass": s.harass.__dict__,
             "console": {"host": s.console.host, "port": s.console.port,
                         "username": s.console.username},
             "log_level": s.log_level,
@@ -1042,7 +1045,7 @@ def build_app(settings: Settings, db: Database, manager: Any,
                             ("physio", req.physio), ("memory", req.memory),
                             ("media", req.media), ("sticker", req.sticker),
                             ("group", req.group), ("voice", req.voice),
-                            ("call", req.call)):
+                            ("call", req.call), ("harass", req.harass)):
             if patch:
                 obj = getattr(s, name)
                 for k, v in patch.items():

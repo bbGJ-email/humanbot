@@ -534,6 +534,16 @@ code{background:var(--bg3);padding:1px 5px;border-radius:4px;font-size:12px}
             <button class="btn ghost sm" id="sl-wake">强制唤醒</button>
             <button class="btn ghost sm" id="sl-sync">补拉离线</button>
           </div>
+          <h3 style="margin-top:16px">连接管理 <span class="tag" id="cn-tag">--</span></h3>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm" id="cn-restart">重启 BOT</button>
+            <button class="btn ghost sm" id="cn-offline">强制下线</button>
+            <button class="btn ghost sm" id="cn-reconn">立即重连</button>
+          </div>
+          <label class="row" style="margin-top:12px;gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="cn-auto">
+            <span>掉线自动重连（每 20 秒检测，睡眠断开不触发）</span>
+          </label>
         </div>
         <div class="card">
           <h3>生理周期 <span class="tag" id="cy-gate">--</span></h3>
@@ -1544,7 +1554,8 @@ $('#m-add').onclick = async () => {
 async function loadSleep() {
   try {
     const s = await api('/api/status');
-    const b = (s.bots && s.bots[0]) || null;
+    const b = (s.bots || []).find(x => String(x.bot_id) === String(CUR_BOT)) ||
+              (s.bots && s.bots[0]) || null;
     if (b) {
       $('#sl-state').textContent = b.sleep_state || '--';
       $('#sl-plan').textContent = b.sleep_plan || '--';
@@ -1557,7 +1568,17 @@ async function loadSleep() {
       const g = $('#cy-gate');
       g.textContent = b.physio_enabled ? '已启用' : '性别门控：不适用';
       g.className = 'badge ' + (b.physio_enabled ? 'b-pink' : 'b-gray');
+      // 连接管理卡片
+      const tag = $('#cn-tag');
+      const on = b.connected && b.listening;
+      tag.textContent = on ? '已连接' : (b.sleep_state === 'ASLEEP' ? '睡眠断开' : '未连接');
+      tag.className = 'tag ' + (on ? '' : 'warn');
+      $('#cn-tag').style.color = on ? 'var(--ok, #2e9e5b)' : '#c26a00';
     }
+    // 自动重连开关状态
+    try {
+      $('#cn-auto').checked = !!s.auto_reconnect;
+    } catch(e) {}
     const d = await api('/api/sleep/log');
     $('#sl-log').innerHTML = (d.logs || []).map(r => `<tr>
       <td>${esc(r.date||'')}</td><td>${esc(r.sleep_at||'--')}</td>
@@ -1574,6 +1595,28 @@ async function sleepAction(a) {
 $('#sl-sleep').onclick = () => sleepAction('force_sleep');
 $('#sl-wake').onclick = () => sleepAction('force_wake');
 $('#sl-sync').onclick = () => sleepAction('sync_offline');
+
+// --- 连接管理 ---
+$('#cn-offline').onclick = () => sleepAction('force_offline');
+$('#cn-reconn').onclick = () => sleepAction('reconnect');
+$('#cn-restart').onclick = async () => {
+  const sel = $('#bot-switch');
+  const name = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '当前 BOT';
+  if (!confirm(`确定重启 ${name.trim()}？重启期间该实例不回复消息（约 5~15 秒），其他实例不受影响。`)) return;
+  try {
+    const r = await api('/api/action', {method:'POST', body:{
+      action:'restart_bot', payload:{bot_id: CUR_BOT}}});
+    if (r.ok) { toast(`已重启：${r.nickname || 'BOT'}`, 'ok'); await refreshDash(); }
+    else toast(r.error || '重启失败', 'err');
+  } catch(e) { toast(e.message,'err'); }
+};
+$('#cn-auto').onchange = async (e) => {
+  try {
+    const r = await api('/api/action', {method:'POST', body:{
+      action:'set_auto_reconnect', payload:{enabled: e.target.checked}}});
+    toast(r.enabled ? '已开启掉线自动重连' : '已关闭掉线自动重连', 'ok');
+  } catch(err) { toast(err.message,'err'); e.target.checked = !e.target.checked; }
+};
 
 // =========================================================================
 // 模型配置

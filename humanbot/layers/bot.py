@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..core import antiai
 from ..core.emotion import (EmotionEngine, MenstrualCycle, annoy_level,
                             mood_of, MOOD_RULES)
+from ..core.harass import HarassEngine
 from ..core.interest import InterestModel
 from ..core.llm import Brain, LLMError
 from ..core.logging_setup import BUS, get_logger
@@ -50,11 +51,15 @@ class BotRuntime:
 
     def __init__(self, settings: Settings, db: Database, pool: ThreadPoolExecutor,
                  boxim: Optional[Any] = None) -> None:
-        self.settings = settings
-        self.db = db
-        self.pool = pool
         # 多账号时，每个 BOT 用自己的 BoxIMConfig；单账号时退回全局配置
         self.boxim = boxim or settings.boxim
+
+        # 每账号可有专属配置覆盖（「疯癫」实例刷屏更凶、外呼更频繁）。
+        # 覆盖后的副本只属于这个实例，其他实例不受影响。
+        self.overrides: Dict[str, Any] = dict(getattr(self.boxim, "overrides", {}) or {})
+        self.settings = settings.derive(self.overrides, boxim=self.boxim)
+        self.db = db
+        self.pool = pool
 
         # 每个账号可以带自己的人设文件（多账号不同性格）；没配就用全局的
         # 相对路径按项目根目录解析，避免受 systemd 工作目录影响
@@ -63,18 +68,20 @@ class BotRuntime:
             pf = str(Path(__file__).resolve().parent.parent.parent / pf)
         self.persona_file = pf
         self.persona: Persona = load_persona(pf)
-        self.brain = Brain(settings, db)
-        self.memory = MemoryStore(db, self.brain, settings)
-        self.emotion = EmotionEngine(db, self.brain, settings)
-        self.media = MediaService(db, settings.media)
-        self.stickers = StickerService(db, settings)
-        self.tools = ToolKit(settings.tools, media=self.media)
-        self.interest = InterestModel(db, self.persona, settings)
-        self.account = AccountBehavior(db, self.persona, settings.humanize)
-        self.output = OutputPlanner(settings.humanize, db)
+        self.brain = Brain(self.settings, db)
+        self.memory = MemoryStore(db, self.brain, self.settings)
+        self.emotion = EmotionEngine(db, self.brain, self.settings)
+        self.media = MediaService(db, self.settings.media)
+        self.stickers = StickerService(db, self.settings)
+        self.tools = ToolKit(self.settings.tools, media=self.media)
+        self.interest = InterestModel(db, self.persona, self.settings)
+        self.account = AccountBehavior(db, self.persona, self.settings.humanize)
+        self.output = OutputPlanner(self.settings.humanize, db)
+        # 主动骚扰（刷屏/主动语音/主动外呼），默认关闭
+        self.harass = HarassEngine(self, db)
 
         # 语音通话
-        self.voice = VoiceService(settings)
+        self.voice = VoiceService(self.settings)
         self.voice.bind_persona(self.persona)
         self.call_flow: Optional[CallFlow] = None
 
@@ -209,6 +216,104 @@ class BotRuntime:
     # ------------------------------------------------------------------
     # 通话信令
     # ------------------------------------------------------------------
+
+    # 关系阶段顺序（低 → 高），主动呼叫门槛判断用
+    _STAGE_ORDER = ["stranger", "acquaintance", "familiar", "close", "dependent"]
+
+    def check_proactive_call(self) -> None:
+        """心跳（每 20s）里跑：判断要不要主动给谁打一个电话。
+
+        所有条件全过 + 概率命中才真正呼出；任何一步不满足直接返回。
+        默认关闭（call.proactive_enabled: false），控制台/配置开启后生效。
+        """
+        cfg = self.settings.call
+        if not (cfg.enabled and getattr(cfg, "proactive_enabled", False)):
+            return
+        if not self.conn or not self.conn.connected or not self.conn.listening:
+            return
+        if self.call_flow is None or self.call_flow.talking:
+            return
+        # 睡着不打；不满/低能量不打
+        if self.sleep and self.sleep.state_of(self.bot_id) == "ASLEEP":
+            return
+        st0 = self.emotion.state(self.bot_id, 0, "private")
+        if st0.emotion.energy < 0.25:
+            return
+        # 时段
+        import datetime as _dt
+        hour = _dt.datetime.now().hour
+        if not (cfg.proactive_start_hour <= hour < cfg.proactive_end_hour):
+            return
+        # 每日配额
+        if self.db.outgoing_calls_today(self.bot_id) >= max(
+                0, int(cfg.proactive_max_per_day)):
+            return
+        # 概率
+        if not dice(float(cfg.proactive_chance)):
+            return
+
+        cand = self._pick_call_candidate(cfg)
+        if cand is None:
+            return
+        peer_id, peer_name, reason = cand
+        log.info("决定主动呼叫 %s：%s", peer_name or peer_id, reason)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.call_flow.run_outgoing(peer_id, peer_name,
+                                            "voice", reason),
+                self._loop)
+        except Exception as exc:
+            log.debug("调度主动呼叫失败: %s", exc)
+
+    def _pick_call_candidate(
+            self, cfg: Any) -> Optional[Tuple[int, str, str]]:
+        """挑一个可以主动打电话的人。找不到返回 None。"""
+        stage_idx = self._STAGE_ORDER.index(
+            str(getattr(cfg, "proactive_min_relation", "close")))
+        now_ts = now()
+        online = set()
+        try:
+            online = {int(f.get("id") or 0)
+                      for f in self.conn.get_online_friends()}
+        except Exception:
+            return None   # 连在线状态都拿不到，别瞎打
+        import random as _random
+        pool: List[Tuple[int, str]] = []
+        for conv in self.db.conversations_of(self.bot_id):
+            if conv["chat_type"] != "private":
+                continue
+            peer = int(conv["peer_id"])
+            if peer not in online:
+                continue
+            # 最近聊过才打（别打"三个月没说话的人"）
+            last_ts = int(conv["last_ts"] or 0)
+            if last_ts <= 0 or (now_ts - last_ts) / 3600.0 > \
+                    float(cfg.proactive_chat_within_hours):
+                continue
+            st = self.emotion.state(self.bot_id, peer, "private")
+            # 关系门槛（未知阶段一律跳过）+ 不在气头上
+            ridx = (self._STAGE_ORDER.index(st.relation)
+                    if st.relation in self._STAGE_ORDER else -1)
+            if ridx < stage_idx:
+                continue
+            if int(st.annoyance or 0) >= 30:
+                continue
+            # 同一人冷却：距最近一次通话（任意方向）要够久
+            last_call = self.db.last_call_with(self.bot_id, peer)
+            if last_call and (now_ts - int(last_call["started_at"] or 0)) \
+                    < float(cfg.proactive_peer_cooldown_hours) * 3600.0:
+                continue
+            name = str(conv.get("peer_name") or peer)
+            pool.append((peer, name))
+        if not pool:
+            return None
+        peer_id, name = _random.choice(pool)
+        reason = pick([
+            "好久没通电话了，想听听 TA 的声音",
+            "刚看到一件好玩的事，忍不住想讲给 TA 听",
+            "闲下来突然想起 TA，打个电话",
+        ])
+        return (peer_id, name, reason)
 
     def _on_rtc(self, msg_type: int, raw: Dict[str, Any]) -> None:
         """通话信令入口（由连接层在 WS 线程中调用）。
@@ -1188,6 +1293,14 @@ class BotRuntime:
             "interests": (self.interest.interest_topics(self.bot_id)
                           if self.interest else []),
             "cost_today": self.brain.cost_today(),
+            # 主动骚扰开关状态（控制台展示用）
+            "harass": {
+                "enabled": bool(getattr(self.settings.harass, "enabled", False)),
+                "private": bool(getattr(self.settings.harass, "private_enabled", False)),
+                "group": bool(getattr(self.settings.harass, "group_enabled", False)),
+                "voice": bool(getattr(self.settings.harass, "voice_enabled", False)),
+                "call": bool(getattr(self.settings.harass, "call_enabled", False)),
+            },
         }
         return d
 

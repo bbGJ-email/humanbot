@@ -122,8 +122,36 @@ class BotManager:
                                 rt.conn.set_head_image(hd)
                         # 主动消息
                         self._check_proactive(rt)
+                        # 主动骚扰：群里刷屏 / 主动私聊 / 主动语音 / 主动外呼
+                        # （默认关闭，由 harass.enabled 控制）
+                        try:
+                            rt.harass.tick()
+                        except Exception as exc:
+                            log.debug("主动骚扰检查异常: %s", exc)
+                        # 主动外呼（默认关，call.proactive_enabled 控制）
+                        try:
+                            rt.check_proactive_call()
+                        except Exception as exc:
+                            log.debug("主动呼叫检查异常: %s", exc)
                     if time.time() - last_life > 120:
                         last_life = time.time()
+                    # 自动重连守护：检测到非睡眠掉线就拉起来
+                    if self.db.get_setting("auto_reconnect") == "1":
+                        for rt in self._bots:
+                            try:
+                                conn = rt.conn
+                                if conn is None:
+                                    continue
+                                asleep = bool(rt.sleep and
+                                              rt.sleep.state_of(rt.bot_id) == "ASLEEP")
+                                if asleep:
+                                    continue  # 主动休眠断开的不算掉线
+                                if not conn.connected or not conn.listening:
+                                    log.info("检测到 %s 掉线，自动重连…",
+                                             conn.nickname or rt.bot_id)
+                                    conn.reconnect()
+                            except Exception as exc:
+                                log.debug("自动重连检查异常: %s", exc)
                     # 表情目录按配置间隔刷新（默认 24 小时）
                     interval = max(600.0, float(
                         getattr(self.settings.sticker, "sync_interval_sec", 86400)))
@@ -216,17 +244,25 @@ class BotManager:
         new.boxim.username = new.boxim.username or self.settings.boxim.username
         self.settings = new
         for b in self._bots:
-            b.settings = new
-            b.brain.reload(new)
-            b.memory.settings = new
-            b.media.cfg = new.media
-            b.output.cfg = new.humanize
+            # 各实例的专属 overrides 要保留，否则「疯癫」实例会被
+            # 热更新成跟其他实例一样的行为
+            b.settings = new.derive(b.overrides, boxim=b.boxim)
+            b.brain.reload(b.settings)
+            b.memory.settings = b.settings
+            b.media.cfg = b.settings.media
+            b.output.cfg = b.settings.humanize
             if b.scheduler:
-                b.scheduler.cfg = new.humanize
+                b.scheduler.cfg = b.settings.humanize
+                b.scheduler.gcfg = b.settings.group
             if b.sleep:
-                b.sleep.cfg = new.sleep
+                b.sleep.cfg = b.settings.sleep
             if b.cycle:
-                b.cycle.cfg = new.physio
+                b.cycle.cfg = b.settings.physio
+            if b.account:
+                b.account.cfg = b.settings.humanize
+            if b.voice:
+                b.voice.cfg = b.settings.voice
+                b.voice.call_cfg = b.settings.call
         if self.brain:
             self.brain.reload(new)
         log.info("配置已热更新")
@@ -297,6 +333,39 @@ class BotManager:
         b.conn.send_image(peer_id, path, chat_type == "group")
         return path
 
+    def _persist_instance_overrides(self, bot: Any, section: str,
+                                     cfg: Any) -> None:
+        """把某个实例的配置段写回它的账号 overrides，并落盘。
+
+        控制台改单实例的行为（比如给「疯癫」打开刷屏）时用这个，
+        这样重启后不会被全局配置冲掉。
+        """
+        username = getattr(bot.boxim, "username", "")
+        if not username:
+            return
+        accounts = self.settings.boxim.accounts
+        for acct in accounts:
+            if acct.get("username") != username:
+                continue
+            ov = acct.get("overrides")
+            if not isinstance(ov, dict):
+                ov = {}
+                acct["overrides"] = ov
+            ov[section] = dict(cfg.__dict__)
+            bot.overrides = ov
+            break
+        else:
+            # 账号不在配置里（控制台临时加的），只改运行时
+            bot.overrides = dict(bot.overrides or {})
+            bot.overrides[section] = dict(cfg.__dict__)
+            return
+        try:
+            self.settings.save()
+            log.info("实例 %s 的 %s 配置已写回 config.yaml",
+                     username, section)
+        except Exception as exc:
+            log.warning("写回配置失败: %s", exc)
+
     def action(self, name: str, payload: Dict[str, Any],
                bot_id: int = 0) -> Dict[str, Any]:
         """执行控制台动作。bot_id=0 用第一个实例。"""
@@ -327,6 +396,58 @@ class BotManager:
             if name == "sync_offline":
                 n = b.conn.sync_offline() if b.conn else 0
                 return {"ok": True, "count": n}
+            if name == "restart_bot":
+                return self.restart_bot(b.bot_id)
+            if name == "force_offline":
+                if b.conn:
+                    b.conn.stop_listening()
+                return {"ok": True}
+            if name == "reconnect":
+                ok = b.conn.reconnect() if b.conn else False
+                return {"ok": bool(ok)}
+            if name == "set_auto_reconnect":
+                self.db.set_setting("auto_reconnect",
+                                    "1" if payload.get("enabled") else "0")
+                return {"ok": True,
+                        "enabled": self.db.get_setting("auto_reconnect") == "1"}
+            # ---------- 主动骚扰开关（实例级）----------
+            if name == "set_harass":
+                # 只改这一个实例的 harass 段，不动全局配置
+                hc = b.settings.harass
+                for k in ("enabled", "private_enabled", "group_enabled",
+                          "voice_enabled", "call_enabled"):
+                    if k in payload:
+                        setattr(hc, k, bool(payload.get(k)))
+                for k in ("private_prob", "group_prob", "voice_prob",
+                          "call_prob"):
+                    if k in payload:
+                        try:
+                            setattr(hc, k, float(payload.get(k)))
+                        except (TypeError, ValueError):
+                            pass
+                for k in ("private_max_per_day", "group_max_per_day",
+                          "voice_max_per_day", "call_max_per_day"):
+                    if k in payload:
+                        try:
+                            setattr(hc, k, int(payload.get(k)))
+                        except (TypeError, ValueError):
+                            pass
+                # 写回账号的 overrides 并落盘，重启后依然生效
+                self._persist_instance_overrides(b, "harass", hc)
+                return {"ok": True, "harass": hc.__dict__}
+            if name == "harass_status":
+                return {"ok": True, "harass": b.settings.harass.__dict__}
+            if name == "harass_trigger":
+                # 手动触发一次（测试用）：kind = private/group/voice
+                kind = str(payload.get("kind") or "private")
+                fn = {"private": b.harass._tick_private,
+                      "group": b.harass._tick_group,
+                      "voice": b.harass._tick_voice,
+                      "call": b.harass._tick_call}.get(kind)
+                if fn is None:
+                    return {"ok": False, "error": "未知的骚扰类型"}
+                fn()
+                return {"ok": True, "kind": kind}
             if name == "set_dnd":
                 ok = b.account.set_dnd(b.conn, int(payload.get("peer_id", 0)),
                                        bool(payload.get("enabled", True)),
@@ -507,6 +628,49 @@ class BotManager:
         }
 
     # ------------------------------------------------------------------
+
+    def restart_bot(self, bot_id: int) -> Dict[str, Any]:
+        """重启单个 BOT 实例（断开 → 重新登录 → 重新监听），不影响其他实例。"""
+        old = self._bot(bot_id)
+        if old is None:
+            return {"ok": False, "error": "BOT 未启动"}
+        username = old.boxim.username
+        # 找回账号配置（保留专属人设、专属 overrides 等字段）
+        acct = next((a for a in self.settings.boxim.account_list()
+                     if a["username"] == username), None)
+        if acct is None:
+            acct = {"username": username, "password": old.boxim.password}
+            pf = getattr(old, "persona_file", "")
+            if pf and pf != self.settings.persona_file:
+                acct["persona"] = pf
+            if getattr(old, "overrides", None):
+                acct["overrides"] = old.overrides
+        cfg = self.settings.boxim.for_account(acct)
+        try:
+            old.stop()
+        except Exception as exc:
+            log.debug("旧实例停止异常: %s", exc)
+        self._bots = [b for b in self._bots if b is not old]
+        rt = BotRuntime(self.settings, self.db, self.pool, boxim=cfg)
+        try:
+            ok = rt.start(self._loop)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("账号 %s 重启异常: %s", username, exc)
+            ok = False
+        if not ok:
+            log.error("账号 %s 重启失败", username)
+            return {"ok": False, "error": f"账号 {username} 重启失败，请看日志"}
+        self._bots.append(rt)
+        # 首实例共享组件指向可能已被替换，重挂
+        first = self._bots[0]
+        self.brain, self.memory = first.brain, first.memory
+        self.media, self.stickers = first.media, first.stickers
+        self.interest = first.interest
+        nick = getattr(rt.conn, "nickname", "") or str(rt.bot_id)
+        BUS.publish("conn", {"event": "restarted", "bot_id": rt.bot_id,
+                             "nickname": nick})
+        log.info("BOT 已重启: %s (id=%s)", nick, rt.bot_id)
+        return {"ok": True, "bot_id": rt.bot_id, "nickname": nick}
 
     def stop(self) -> None:
         self._running = False

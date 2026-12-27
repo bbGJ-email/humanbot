@@ -41,9 +41,13 @@ class BoxIMConfig:
     sync_nickname: bool = False
     # 该账号专属的人设文件路径（多账号各自性格时用）；空 = 用全局 persona_file
     persona_file: str = ""
+    # 该账号专属的配置覆盖（见 Settings.derive）：{"humanize": {...}, ...}
+    overrides: Dict[str, Any] = field(default_factory=dict)
     # 多账号：要同时跑几个 BOT 时填这里，每项 {username, password}
     # 可选 persona 字段指定该账号的人设文件（相对根目录或绝对路径），
     # 不填则用全局 persona_file。留空列表则只用上面的 username/password 单账号。
+    # 可选 overrides 字段：该账号专属的配置覆盖（见 Settings.derive），
+    # 用来让某个实例的行为跟其他实例不一样（如「疯癫」实例刷屏更凶）。
     accounts: List[Dict[str, str]] = field(default_factory=list)
 
     def account_list(self) -> List[Dict[str, str]]:
@@ -64,6 +68,9 @@ class BoxIMConfig:
                 pf = str(a.get("persona") or "").strip()
                 if pf:
                     item["persona"] = pf
+                ov = a.get("overrides")
+                if isinstance(ov, dict) and ov:
+                    item["overrides"] = ov
                 out.append(item)
         if not out and self.username and self.password:
             out.append({"username": self.username, "password": self.password})
@@ -81,6 +88,7 @@ class BoxIMConfig:
             sync_nickname=self.sync_nickname,
             persona_file=acct.get("persona", ""),
             accounts=[],
+            overrides=acct.get("overrides") or {},
         )
 
     @classmethod
@@ -94,6 +102,8 @@ class BoxIMConfig:
                             "password": str(a.get("password", ""))}
                     if a.get("persona"):
                         item["persona"] = str(a["persona"])
+                    if isinstance(a.get("overrides"), dict) and a["overrides"]:
+                        item["overrides"] = a["overrides"]
                     accounts.append(item)
         return cls(
             username=str(d.get("username") or _env("BOXIM_USERNAME", "")),
@@ -521,6 +531,62 @@ class StickerConfig:
 
 
 @dataclass
+class HarassConfig:
+    """主动骚扰参数（疯癫实例专用）。
+
+    这一段和「拟人化」是两码事：拟人化是**有人找她说话时**怎么回，
+    这里是**没人找她时**她主动找事——群里刷屏、私聊连发、发语音、
+    打电话轰炸。
+
+    全部默认关闭，且所有行为都有配额和冷却兜底——不然这玩意儿
+    很快就会被平台判定为骚扰账号。
+    """
+
+    enabled: bool = False           # 总开关
+
+    # ---- 私聊轰炸 ----
+    private_enabled: bool = False   # 私聊主动连发
+    private_min_interval: int = 1800    # 同一人的两次主动私聊间隔（秒）
+    private_max_per_day: int = 10        # 每 BOT 每天主动私聊上限
+    private_multi_burst: int = 3         # 一次连发几条
+    private_burst_gap: float = 1.2       # 连发间隔（秒）
+    private_min_relation: str = "familiar"  # 关系门槛：陌生人不主动骚扰
+    private_prob: float = 0.15           # 每次心跳检查的命中概率
+
+    # ---- 群聊刷屏 ----
+    group_enabled: bool = False     # 群里主动发言（没人 @ 也插嘴）
+    group_min_interval: int = 300   # 同一群的两次主动发言间隔（秒）
+    group_max_per_day: int = 20     # 每 BOT 每天群发言上限
+    group_prob: float = 0.25        # 每次心跳检查的命中概率
+    group_multi_burst: int = 2      # 一次连发几条
+
+    # ---- 主动语音 ----
+    voice_enabled: bool = False    # 主动发语音（私聊/群）
+    voice_min_interval: int = 3600  # 两次主动语音的间隔（秒）
+    voice_max_per_day: int = 5      # 每天主动语音上限
+    voice_prob: float = 0.08        # 每次心跳检查的命中概率
+    voice_private_only: bool = False  # 只在私聊发语音，不在群里发
+
+    # ---- 主动打电话 ----
+    call_enabled: bool = False     # 主动外呼轰炸（走 CallFlow 那条链）
+    call_min_interval: int = 7200   # 两次主动外呼的间隔（秒）
+    call_max_per_day: int = 3       # 每天主动外呼上限
+    call_prob: float = 0.03         # 每次心跳检查的命中概率
+    call_min_relation: str = "familiar"
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "HarassConfig":
+        inst = cls()
+        for k, v in (d or {}).items():
+            if hasattr(inst, k):
+                try:
+                    setattr(inst, k, type(getattr(inst, k))(v))
+                except (TypeError, ValueError):
+                    pass
+        return inst
+
+
+@dataclass
 class GroupConfig:
     """群聊参与度参数（策划案 §7）。"""
 
@@ -545,6 +611,11 @@ class GroupConfig:
     proactive_min_weight: float = 0.42
     # 每群每小时主动开口上限
     proactive_hourly_cap: int = 4
+    # 群消息的响应阈值：权重达到它就直接回
+    respond_threshold: float = 0.5
+    # 权重不够阈值时，按 权重×本系数 掷骰决定要不要插嘴
+    # （系数越大越爱插嘴；1.0 = 概率等于权重本身）
+    respond_prob_scale: float = 1.2
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "GroupConfig":
@@ -638,6 +709,17 @@ class CallConfig:
     night_min_relation: str = "close"     # 深夜只有亲密关系才接
     cooldown_sec: int = 300               # 刚挂断后的冷却期
 
+    # ---- 主动外呼（BOT 觉得想你了，给对方打一个）----
+    proactive_enabled: bool = False       # 默认关闭
+    proactive_max_per_day: int = 1        # 每 BOT 每天最多主动打几个
+    proactive_min_relation: str = "close"  # 关系门槛：只有到 close 才主动打
+    proactive_peer_cooldown_hours: float = 24.0  # 同一个人两次主动呼叫最小间隔
+    proactive_chat_within_hours: float = 24.0    # 只打"最近聊过"的人
+    proactive_start_hour: int = 9         # 允许外呼的时段（本地小时）
+    proactive_end_hour: int = 22
+    proactive_chance: float = 0.02        # 每 20s 心跳检查的基础命中概率
+    proactive_ring_timeout: int = 40      # 主动呼叫响铃多久没人接就取消
+
     # ---- 振铃延迟（秒）：拟人化的灵魂，绝不秒接 ----
     ring_delay_min: float = 2.5
     ring_delay_max: float = 7.0
@@ -690,6 +772,7 @@ class Settings:
     group: GroupConfig = field(default_factory=GroupConfig)
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     call: CallConfig = field(default_factory=CallConfig)
+    harass: HarassConfig = field(default_factory=HarassConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     console: ConsoleConfig = field(default_factory=ConsoleConfig)
     db_path: str = str(DATA_DIR / "humanbot.db")
@@ -697,6 +780,48 @@ class Settings:
     persona_file: str = str(ROOT / "persona.yaml")
 
     _raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    # -- 单实例配置覆盖 ---------------------------------------------------
+
+    def derive(self, overrides: Optional[Dict[str, Any]] = None,
+               boxim: Optional[BoxIMConfig] = None) -> "Settings":
+        """按账号 overrides 派生一份「专属配置」。
+
+        多实例时，全局配置对所有 BOT 一视同仁；但「疯癫」这种人格
+        需要跟别人完全不同的行为参数（刷屏更凶、外呼更频繁），
+        所以给每个账号一份独立的 Settings 副本。
+
+        overrides 形如：
+            {"humanize": {"daily_send_limit": 2000},
+             "harass": {"group_enabled": True}}
+
+        只覆盖白名单里的段，其余段与全局共享同一对象（只读使用，
+        没必要复制，省内存也避免热更新时不同步）。
+        """
+        if not overrides:
+            return self
+        import copy as _copy
+        s = _copy.copy(self)
+        for section, fields in (overrides or {}).items():
+            if not isinstance(fields, dict):
+                continue
+            cur = getattr(self, section, None)
+            if cur is None or not hasattr(cur, "__dataclass_fields__"):
+                log.warning("未知的配置段：%s", section)
+                continue
+            new_cfg = _copy.copy(cur)
+            for k, v in fields.items():
+                if not hasattr(new_cfg, k):
+                    log.warning("配置段 %s 里没有字段 %s", section, k)
+                    continue
+                try:
+                    setattr(new_cfg, k, type(getattr(cur, k))(v))
+                except (TypeError, ValueError):
+                    log.warning("配置覆盖 %s.%s 取值不合法：%r", section, k, v)
+            setattr(s, section, new_cfg)
+        if boxim is not None:
+            s.boxim = boxim
+        return s
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "Settings":
@@ -718,6 +843,7 @@ class Settings:
             console=ConsoleConfig.from_dict(raw.get("console", {})),
             voice=VoiceConfig.from_dict(raw.get("voice", {})),
             call=CallConfig.from_dict(raw.get("call", {})),
+            harass=HarassConfig.from_dict(raw.get("harass", {})),
             tools=ToolsConfig.from_dict(raw.get("tools", {})),
             db_path=raw.get("db_path", str(DATA_DIR / "humanbot.db")),
             log_level=str(raw.get("log_level", "INFO")).upper(),
@@ -759,6 +885,7 @@ class Settings:
         raw["group"] = self.group.__dict__
         raw["voice"] = self.voice.__dict__
         raw["call"] = self.call.__dict__
+        raw["harass"] = self.harass.__dict__
         raw["tools"] = self.tools.__dict__
         raw["console"] = {
             "enabled": self.console.enabled,

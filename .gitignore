@@ -2,6 +2,7 @@
 data/
 logs/
 assets/media/
+assets/voice_tmp/
 .env
 .venv/
 venv/

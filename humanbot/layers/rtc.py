@@ -457,7 +457,18 @@ class RTCBridge:
                 mt = int(msg_data.get("type") or 0)
                 log.info("RTCBridge 直接收到 rtc_message type=%s", mt)
                 content = msg_data.get("content") or ""
-                if mt == 107:      # RTC_OFFER
+                if mt == 102:      # RTC_ACCEPT：主叫场景下 content 就是 answer
+                    sdp = content
+                    try:
+                        parsed = json.loads(content) if content else {}
+                        if isinstance(parsed, dict):
+                            sdp = parsed.get("sdp") or content
+                    except (ValueError, TypeError):
+                        pass
+                    if sdp:
+                        log.info("对方已接听，answer %d 字节", len(sdp))
+                        self.on_remote_sdp(sdp)
+                elif mt == 107:      # RTC_OFFER
                     sdp = content
                     # 现场取证：保存服务端推来的**完整** content（不只是 SDP）。
                     # 若 content 里除 sdp 外还带 type/mode 等字段，那 BOT 回

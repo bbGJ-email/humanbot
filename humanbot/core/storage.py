@@ -692,6 +692,17 @@ class Database:
         )
         return int(row["c"]) if row else 0
 
+    def outgoing_calls_today(self, bot_id: int) -> int:
+        """今天 BOT 主动外呼的次数（不含来电）。用于主动呼叫配额。"""
+        start = int(time.mktime(time.strptime(time.strftime("%Y-%m-%d"),
+                                              "%Y-%m-%d")))
+        row = self.query_one(
+            "SELECT COUNT(*) AS c FROM calls "
+            "WHERE bot_id=? AND direction='outgoing' AND started_at>=?",
+            (bot_id, start),
+        )
+        return int(row["c"]) if row else 0
+
     def call_transcript(self, call_id: int, limit: int = 200) -> List[sqlite3.Row]:
         return self.query(
             "SELECT * FROM call_transcript WHERE call_id=? ORDER BY id LIMIT ?",
