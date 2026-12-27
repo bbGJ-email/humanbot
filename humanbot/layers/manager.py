@@ -384,8 +384,26 @@ class BotManager:
                      "member_count": g.member_count} for g in gs]}
             if op == "create":
                 name = str(payload.get("name") or "发癫小群")
-                g = im.create_group(name)
-                return {"ok": True, "group_id": g.id, "name": g.name}
+                uids = payload.get("user_ids") or []
+                if isinstance(uids, (str, int)):
+                    uids = [uids]
+                uids = [int(u) for u in uids]
+                # 服务端 /api/group/create 恒返回 500「系统繁忙」，
+                # 可用的入口是 /api/group/new（必须带 userIds）。
+                from urllib.parse import urljoin
+                http = im._http
+                resp = http.session.request(
+                    "POST", urljoin(http._config.base_url, "/api/group/new"),
+                    json={"name": name, "userIds": uids},
+                    headers=http._build_headers(None), timeout=20,
+                    verify=http._config.ssl_verify)
+                data = resp.json()
+                if data.get("code") != 200:
+                    return {"ok": False,
+                            "error": data.get("message") or "建群失败"}
+                g = data.get("data") or {}
+                return {"ok": True, "group_id": g.get("id"),
+                        "name": g.get("name")}
             if op == "invite":
                 gid = int(payload.get("group_id") or 0)
                 uids = payload.get("user_ids") or []
@@ -394,8 +412,12 @@ class BotManager:
                 uids = [int(u) for u in uids]
                 if not gid or not uids:
                     return {"ok": False, "error": "缺少 group_id 或 user_ids"}
-                im.invite_to_group(gid, uids)
-                return {"ok": True, "group_id": gid, "invited": len(uids)}
+                # /api/group/invite 服务端目前恒 500，这里如实报错
+                try:
+                    im.invite_to_group(gid, uids)
+                    return {"ok": True, "group_id": gid, "invited": len(uids)}
+                except Exception as exc:
+                    return {"ok": False, "error": "拉人失败：%s" % exc}
             if op == "members":
                 gid = int(payload.get("group_id") or 0)
                 ms = im.get_group_members(gid) or []
