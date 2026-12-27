@@ -366,6 +366,47 @@ class BotManager:
         except Exception as exc:
             log.warning("写回配置失败: %s", exc)
 
+    def _group_manage(self, b: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """群管理（建群 / 拉人 / 查成员 / 列群）。
+
+        走进程内已有的 BoxIM 会话，不重新登录——重新登录会把
+        正在跑的实例顶下线。
+        """
+        im = getattr(b.conn, "im", None) if b.conn else None
+        if im is None:
+            return {"ok": False, "error": "实例未连接"}
+        op = str(payload.get("op") or "list")
+        try:
+            if op == "list":
+                gs = im.get_groups() or []
+                return {"ok": True, "groups": [
+                    {"id": g.id, "name": g.name,
+                     "member_count": g.member_count} for g in gs]}
+            if op == "create":
+                name = str(payload.get("name") or "发癫小群")
+                g = im.create_group(name)
+                return {"ok": True, "group_id": g.id, "name": g.name}
+            if op == "invite":
+                gid = int(payload.get("group_id") or 0)
+                uids = payload.get("user_ids") or []
+                if isinstance(uids, (str, int)):
+                    uids = [uids]
+                uids = [int(u) for u in uids]
+                if not gid or not uids:
+                    return {"ok": False, "error": "缺少 group_id 或 user_ids"}
+                im.invite_to_group(gid, uids)
+                return {"ok": True, "group_id": gid, "invited": len(uids)}
+            if op == "members":
+                gid = int(payload.get("group_id") or 0)
+                ms = im.get_group_members(gid) or []
+                return {"ok": True, "members": [
+                    {"id": u.id, "nick_name": u.nick_name,
+                     "user_name": u.user_name} for u in ms]}
+        except Exception as exc:
+            log.warning("群管理失败(%s): %s", op, exc)
+            return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": "未知操作：%s" % op}
+
     def action(self, name: str, payload: Dict[str, Any],
                bot_id: int = 0) -> Dict[str, Any]:
         """执行控制台动作。bot_id=0 用第一个实例。"""
@@ -449,6 +490,8 @@ class BotManager:
                     return {"ok": False, "error": "未知的骚扰类型"}
                 fn(force=True)
                 return {"ok": True, "kind": kind}
+            if name == "group_manage":
+                return self._group_manage(b, payload)
             if name == "set_dnd":
                 ok = b.account.set_dnd(b.conn, int(payload.get("peer_id", 0)),
                                        bool(payload.get("enabled", True)),
