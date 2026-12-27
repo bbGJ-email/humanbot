@@ -402,6 +402,20 @@ class BotManager:
                 return {"ok": True, "members": [
                     {"id": u.id, "nick_name": u.nick_name,
                      "user_name": u.user_name} for u in ms]}
+            if op == "raw":
+                # 调试用：直接打服务端接口，看完整 {code,message,data}
+                from urllib.parse import urljoin
+                http = im._http
+                method = str(payload.get("method") or "GET").upper()
+                path = str(payload.get("path") or "")
+                body = payload.get("body")
+                url = urljoin(http._config.base_url, path)
+                hdr = http._build_headers(None)
+                resp = http.session.request(
+                    method, url, json=body, headers=hdr, timeout=20,
+                    verify=http._config.ssl_verify)
+                return {"ok": True, "status": resp.status_code,
+                        "body": resp.text[:1500]}
         except Exception as exc:
             log.warning("群管理失败(%s): %s", op, exc)
             return {"ok": False, "error": str(exc)}

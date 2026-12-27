@@ -135,29 +135,53 @@ class HarassEngine:
         return out
 
     def _group_candidates(self) -> List[Tuple[int, str]]:
-        """可主动刷屏的群（她待过、且没被静音）。"""
+        """可主动刷屏的群（她待过、且没被静音）。
+
+        以 SDK 的群列表为准——刚建群还没聊过一句时，
+        DB 会话表里根本不会有这个群，只查表会漏掉。
+        """
         out: List[Tuple[int, str]] = []
+        seen = set()
+        # 先取 SDK 群列表（拿得到群名，也拿得到新群）
+        try:
+            im = getattr(self.rt.conn, "im", None) if self.rt.conn else None
+            groups = im.get_groups() if im is not None else []
+            for g in groups or []:
+                gid = int(getattr(g, "id", 0) or 0)
+                if gid <= 0:
+                    continue
+                if self._group_muted(gid):
+                    continue
+                seen.add(gid)
+                out.append((gid, str(getattr(g, "name", "") or gid)))
+        except Exception as exc:
+            log.debug("取群列表失败，回落到会话表: %s", exc)
+        # 再补上会话表里的群（万一 SDK 列表不全）
         try:
             convs = self.db.conversations_of(self.rt.bot_id)
         except Exception:
-            return []
+            convs = []
         for conv in convs:
             if conv["chat_type"] != "group":
                 continue
             gid = int(conv["peer_id"])
-            if gid <= 0:
+            if gid <= 0 or gid in seen:
                 continue
-            # 群免打扰：控制台设的 muted_until 生效期间不刷屏
-            try:
-                row = self.db.query_one(
-                    "SELECT muted_until FROM group_rules WHERE group_id=? "
-                    "AND bot_id=?", (gid, self.rt.bot_id))
-                if row and int(row["muted_until"] or 0) > now():
-                    continue
-            except Exception:
-                pass
+            if self._group_muted(gid):
+                continue
+            seen.add(gid)
             out.append((gid, str(conv["title"] or gid)))
         return out
+
+    def _group_muted(self, gid: int) -> bool:
+        """控制台设的群免打扰是否还在生效期内。"""
+        try:
+            row = self.db.query_one(
+                "SELECT muted_until FROM group_rules WHERE group_id=? "
+                "AND bot_id=?", (gid, self.rt.bot_id))
+            return bool(row and int(row["muted_until"] or 0) > now())
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------
     # 话术
