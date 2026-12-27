@@ -575,7 +575,14 @@ code{background:var(--bg3);padding:1px 5px;border-radius:4px;font-size:12px}
             <button class="btn ghost sm" id="hz-test-private">试发私聊</button>
             <button class="btn ghost sm" id="hz-test-group">试刷群</button>
             <button class="btn ghost sm" id="hz-test-voice">试发语音</button>
+            <button class="btn ghost sm" id="hz-test-call">试打电话</button>
           </div>
+          <div class="row" style="margin-top:12px;gap:8px">
+            <button class="btn ghost sm" id="hz-group-create">建个群</button>
+            <button class="btn ghost sm" id="hz-group-list">看她在哪些群</button>
+          </div>
+          <div id="hz-group-out" class="hint"
+               style="margin-top:8px;white-space:pre-wrap"></div>
         </div>
         <div class="card">
           <h3>生理周期 <span class="tag" id="cy-gate">--</span></h3>
@@ -1684,7 +1691,7 @@ for (const k in HZ_FIELDS) {
     } catch(err) { toast(err.message,'err'); loadHarass(); }
   };
 }
-['private','group','voice'].forEach(kind => {
+['private','group','voice','call'].forEach(kind => {
   const el = document.getElementById('hz-test-' + kind);
   if (!el) return;
   el.onclick = async () => {
@@ -1695,6 +1702,36 @@ for (const k in HZ_FIELDS) {
     } catch(err) { toast(err.message,'err'); }
   };
 });
+
+// 群管理：建群 / 看群
+const hzOut = document.getElementById('hz-group-out');
+const hzCreate = document.getElementById('hz-group-create');
+const hzList = document.getElementById('hz-group-list');
+if (hzCreate) {
+  hzCreate.onclick = async () => {
+    const name = prompt('群名叫什么？', '癫癫发疯小群');
+    if (!name) return;
+    try {
+      const r = await api('/api/action', {method:'POST', body:{
+        action:'group_manage', payload:{bot_id: CUR_BOT, op:'create', name}}});
+      if (hzOut) hzOut.textContent = '建好了：' + (r.name || '') +
+          '（ID ' + (r.group_id || '-') + '）';
+      toast('群已创建', 'ok');
+    } catch(err) { toast(err.message,'err'); }
+  };
+}
+if (hzList) {
+  hzList.onclick = async () => {
+    try {
+      const r = await api('/api/action', {method:'POST', body:{
+        action:'group_manage', payload:{bot_id: CUR_BOT, op:'list'}}});
+      const gs = r.groups || [];
+      if (hzOut) hzOut.textContent = gs.length
+        ? gs.map(g => (g.id || '-') + ' · ' + (g.name || '')).join('\n')
+        : '她一个群都没有';
+    } catch(err) { toast(err.message,'err'); }
+  };
+}
 
 // =========================================================================
 // 模型配置
