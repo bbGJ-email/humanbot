@@ -546,6 +546,38 @@ code{background:var(--bg3);padding:1px 5px;border-radius:4px;font-size:12px}
           </label>
         </div>
         <div class="card">
+          <h3>主动骚扰 <span class="tag" id="hz-tag">--</span></h3>
+          <div class="hint" style="margin-bottom:10px">
+            没人找她说话时她自己在干什么。仅对当前实例生效，其他实例不受影响。
+            所有行为都有每日配额 + 冷却间隔 + 关系门槛兜底。
+          </div>
+          <label class="row" style="gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="hz-enabled">
+            <span>总开关</span>
+          </label>
+          <label class="row" style="margin-top:6px;gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="hz-private">
+            <span>私聊主动连发</span>
+          </label>
+          <label class="row" style="margin-top:6px;gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="hz-group">
+            <span>群聊刷屏</span>
+          </label>
+          <label class="row" style="margin-top:6px;gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="hz-voice">
+            <span>主动发语音</span>
+          </label>
+          <label class="row" style="margin-top:6px;gap:8px;align-items:center;cursor:pointer">
+            <input type="checkbox" id="hz-call">
+            <span>主动打电话</span>
+          </label>
+          <div class="row" style="margin-top:12px">
+            <button class="btn ghost sm" id="hz-test-private">试发私聊</button>
+            <button class="btn ghost sm" id="hz-test-group">试刷群</button>
+            <button class="btn ghost sm" id="hz-test-voice">试发语音</button>
+          </div>
+        </div>
+        <div class="card">
           <h3>生理周期 <span class="tag" id="cy-gate">--</span></h3>
           <div class="kv"><span class="k">阶段</span><span class="v" id="cy-phase">--</span></div>
           <div class="kv"><span class="k">周期第几天</span><span class="v" id="cy-day">--</span></div>
@@ -1579,6 +1611,7 @@ async function loadSleep() {
     try {
       $('#cn-auto').checked = !!s.auto_reconnect;
     } catch(e) {}
+    loadHarass();
     const d = await api('/api/sleep/log');
     $('#sl-log').innerHTML = (d.logs || []).map(r => `<tr>
       <td>${esc(r.date||'')}</td><td>${esc(r.sleep_at||'--')}</td>
@@ -1617,6 +1650,51 @@ $('#cn-auto').onchange = async (e) => {
     toast(r.enabled ? '已开启掉线自动重连' : '已关闭掉线自动重连', 'ok');
   } catch(err) { toast(err.message,'err'); e.target.checked = !e.target.checked; }
 };
+
+// --- 主动骚扰 ---
+const HZ_FIELDS = {enabled:'hz-enabled', private_enabled:'hz-private',
+  group_enabled:'hz-group', voice_enabled:'hz-voice', call_enabled:'hz-call'};
+async function loadHarass() {
+  try {
+    const r = await api('/api/action', {method:'POST', body:{
+      action:'harass_status', payload:{bot_id: CUR_BOT}}});
+    const h = (r && r.harass) || {};
+    for (const k in HZ_FIELDS) {
+      const el = document.getElementById(HZ_FIELDS[k]);
+      if (el) el.checked = !!h[k];
+    }
+    const tag = $('#hz-tag');
+    if (tag) {
+      const on = !!h.enabled;
+      tag.textContent = on ? '已开启' : '已关闭';
+      tag.className = 'tag ' + (on ? '' : 'warn');
+    }
+  } catch(e) {}
+}
+for (const k in HZ_FIELDS) {
+  const el = document.getElementById(HZ_FIELDS[k]);
+  if (!el) continue;
+  el.onchange = async () => {
+    const payload = {bot_id: CUR_BOT};
+    payload[k] = el.checked;
+    try {
+      await api('/api/action', {method:'POST', body:{action:'set_harass', payload}});
+      toast('已保存到 config.yaml', 'ok');
+      loadHarass();
+    } catch(err) { toast(err.message,'err'); loadHarass(); }
+  };
+}
+['private','group','voice'].forEach(kind => {
+  const el = document.getElementById('hz-test-' + kind);
+  if (!el) return;
+  el.onclick = async () => {
+    try {
+      await api('/api/action', {method:'POST', body:{
+        action:'harass_trigger', payload:{bot_id: CUR_BOT, kind}}});
+      toast('已触发一次（无符合条件的目标时会静默跳过）', 'ok');
+    } catch(err) { toast(err.message,'err'); }
+  };
+});
 
 // =========================================================================
 // 模型配置
