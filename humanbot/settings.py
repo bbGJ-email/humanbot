@@ -1,12 +1,15 @@
 """全局配置：YAML 文件 + 环境变量覆盖。"""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
+
+log = logging.getLogger("humanbot.settings")
 
 # 项目根目录（humanbot/settings.py -> humanbot/ -> 项目根）
 ROOT = Path(__file__).resolve().parent.parent
